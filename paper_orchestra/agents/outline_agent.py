@@ -11,6 +11,7 @@ experimental requirements) and produces a structured JSON outline with:
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -41,7 +42,7 @@ The outline MUST contain exactly these top-level keys:
 }
 
 Each visualization_plan entry:
-  {"figure_id": "fig1", "description": "...", "figure_type": "plot|table|diagram|confusion_matrix|roc_curve|morphology_probe|morphology_examples|training_curves",
+  {"figure_id": "fig1", "description": "...", "figure_type": "plot|table|diagram|pipeline_diagram|usage_scenario|<a figure_type named below>",
    "data_source": "...", "placement_section": "sec_experiments"}
 
 Each research_graph entry:
@@ -56,6 +57,13 @@ Each experiment_plan entry:
   {"experiment_id": "exp1", "name": "...", "description": "...",
    "script": "<a filename from the Available scripts list>", "expected_outputs": ["metrics.json"],
    "depends_on": [], "target": "colab|jetson"}
+
+Plan exactly one "pipeline_diagram" figure (the flow chart of the proposed method: data, split, models,
+evaluation, explanation, deployment) and place it in the methodology section; it is drawn from the methodology text.
+
+Also plan exactly one "usage_scenario" figure: a drawing of a realistic scenario of use of the method (who provides the
+input, where the method runs, what it returns, who acts on it), placed in the discussion or deployment section.  Its
+caption must call it a proposed scenario, not a validated one.
 
 Experiment targets: model TRAINING and any export step run on "colab" (GPU
 cloud).  EDGE DEPLOYMENT benchmarks (latency, throughput, size of PyTorch, ONNX
@@ -107,6 +115,10 @@ class OutlineAgent(BaseAgent):
 
         self._drop_unrunnable(outline, state)
         self._complete_plan(outline, state)
+        self._ensure_diagram(outline, "pipeline_diagram", "fig_pipeline", ("method",),
+                             "Overview of the proposed method: from the data and split, through the models and their evaluation, to the explanation analysis and deployment")
+        self._ensure_diagram(outline, "usage_scenario", "fig_scenario", ("discussion", "deploy", "result"),
+                             "Proposed real-world scenario of use: who provides the input, where the method runs, what it returns and who acts on it (a proposal, not a validated deployment)")
 
         # Persist the outline as it will run (after the plan was completed)
         self._write("outline.json", json.dumps(outline.model_dump(mode="json"), indent=2, ensure_ascii=False))
@@ -130,10 +142,15 @@ class OutlineAgent(BaseAgent):
     def _available_scripts(self, exp) -> dict[str, str]:
         """Map script filename -> first docstring line, for every .py in the script folders."""
         found: dict[str, str] = {}
+        dom = domain_of(exp)
+        bundled_only = dom.name not in ("microscopy", "photos")  # the other recipes see only their own bundled scripts
         for d in self._script_dirs(exp):
+            own = exp is not None and exp.scripts_dir and Path(d) == Path(exp.scripts_dir)
             for f in sorted(d.glob("*.py")) if d.is_dir() else []:
                 if f.name in found or f.name in HELPER_SCRIPTS:
                     continue
+                if bundled_only and not own and f.name not in dom.targets:
+                    continue  # a leukemia or photograph script must not be offered to a segmentation paper
                 text = f.read_text(encoding="utf-8", errors="ignore").lstrip()
                 m = re.match(r'(?:"""|\'\'\')(.*?)(?:\n|"""|\'\'\')', text)
                 found[f.name] = m.group(1).strip() if m else ""
@@ -159,6 +176,10 @@ class OutlineAgent(BaseAgent):
             )
         return ""
 
+    @staticmethod
+    def _has_jetson(exp) -> bool:
+        return bool(exp and (exp.jetson.host or os.environ.get("JETSON_HOST")))
+
     def _drop_unrunnable(self, outline: Outline, state: PipelineState) -> None:
         """Remove experiments whose script does not exist, so none fails on a made-up filename."""
         exp = state.inputs.experiment_requirements
@@ -169,9 +190,9 @@ class OutlineAgent(BaseAgent):
         for p in outline.experiment_plan:
             if p.script not in available:
                 self.logger.warning("Dropping experiment %s: script '%s' does not exist", p.experiment_id, p.script)
-        outputs = domain_of(exp).outputs
+        dom, jetson = domain_of(exp), self._has_jetson(exp)
         for p in kept:
-            p.expected_outputs = outputs.get(p.script, p.expected_outputs)
+            p.expected_outputs = dom.outputs_for(p.script, jetson) or p.expected_outputs
         ids = {p.experiment_id for p in kept}
         for p in kept:
             p.depends_on = [d for d in p.depends_on if d in ids]
@@ -221,27 +242,49 @@ class OutlineAgent(BaseAgent):
             outline.visualization_plan = [v for v in outline.visualization_plan if v.figure_id not in table_figs]
             for w in outline.writing_plan:
                 w.figures = [f for f in w.figures if f not in table_figs]
+        # The writer only places the figures its section lists, so each planned figure must be listed by a section: the one the
+        # visualization plan names, else the results section (a planner can name a figure in one plan and forget it in the other).
+        placed = {f for w in outline.writing_plan for f in w.figures}
+        by_id = {w.section_id: w for w in outline.writing_plan}
+        for v in outline.visualization_plan:
+            if v.figure_id in placed:
+                continue
+            target = by_id.get(v.placement_section) or next((w for w in outline.writing_plan if "result" in w.section_id.lower()), None) \
+                or (outline.writing_plan[-2] if len(outline.writing_plan) > 1 else None)
+            if target is not None:
+                target.figures.append(v.figure_id)
+                self.logger.info("  Figure %s was in no section's list; placed in %s", v.figure_id, target.section_id)
         plans = {p.script: p for p in outline.experiment_plan if p.script in dom.targets}
         edge = [s for s in dom.edge if s in plans]
         chain = [c for c in dom.chain if c in scripts]
-        chained = bool(edge) and exp.colab.enabled and set(dom.required) <= set(chain)
+        chained = (bool(edge) or not dom.edge) and exp.colab.enabled and set(dom.required) <= set(chain)
 
         def new_id() -> str:
             used = {p.experiment_id for p in outline.experiment_plan}
             return next(f"exp{i}" for i in range(1, 99) if f"exp{i}" not in used)
 
+        jetson = self._has_jetson(exp)
+        auto = [a for a in dom.edge_auto if a in scripts]  # Jetson stages that follow from the form, not from the planner
+        if dom.name == "generic" and exp.models:
+            self.logger.error("No bundled recipe matches the title, dataset and models (%s): no experiment will run. "
+                              "Name the recipe in the form or describe the task (e.g. segmentation).", ", ".join(exp.models))
         if chained:
-            for script in chain:
+            for script in chain + (auto if jetson else []):
                 if script not in plans:
                     plans[script] = ExperimentPlan(experiment_id=new_id(), name=dom.names[script], script=script)
                     outline.experiment_plan.append(plans[script])
+            if not jetson:  # no Jetson was set up: a planned edge stage could not run
+                outline.experiment_plan = [p for p in outline.experiment_plan if p.script not in auto]
+                plans = {k: v for k, v in plans.items() if k not in auto}
         else:  # no Colab training: the model is already on the Jetson, so the chain has no place
-            outline.experiment_plan = [p for p in outline.experiment_plan if p.script not in dom.chain]
-            plans = {k: v for k, v in plans.items() if k not in dom.chain}
+            outline.experiment_plan = [p for p in outline.experiment_plan if p.script not in dom.chain and p.script not in auto]
+            plans = {k: v for k, v in plans.items() if k not in dom.chain and k not in auto}
+            if jetson and auto:
+                self.logger.error("A Jetson is set up but its benchmark needs the models trained on Colab: enable Colab to get the edge results.")
 
         for script, plan in plans.items():
             plan.target = (dom.chained_targets.get(script) if chained else None) or dom.targets[script]
-            plan.expected_outputs = dom.outputs[script]
+            plan.expected_outputs = dom.outputs_for(script, jetson)
         if chained:
             for script, needs in dom.needs.items():  # what each script reads from the experiments before it
                 if script in plans:
@@ -257,6 +300,12 @@ class OutlineAgent(BaseAgent):
         for v in outline.visualization_plan:  # a result figure takes its data from the experiment that writes it
             if v.figure_type in dom.figures and dom.figures[v.figure_type][0] in plans:
                 v.data_source = plans[dom.figures[v.figure_type][0]].experiment_id
+        gone = {v.figure_id for v in outline.visualization_plan if v.figure_type in dom.figures and dom.figures[v.figure_type][0] not in plans
+                and dom.figures[v.figure_type][0] in dom.edge_auto}  # an edge figure with no edge stage (no Jetson) would be empty
+        if gone:
+            outline.visualization_plan = [v for v in outline.visualization_plan if v.figure_id not in gone]
+            for w in outline.writing_plan:
+                w.figures = [f for f in w.figures if f not in gone]
 
         home = next((w for w in outline.writing_plan if re.search(r"result|experiment", f"{w.section_id} {w.title}", re.I)), None)
         for ftype, (script, caption) in dom.figures.items():
@@ -270,6 +319,28 @@ class OutlineAgent(BaseAgent):
             if home:
                 home.figures.append(fid)
         self.logger.info("Experiment plan: %s", ", ".join(f"{p.experiment_id}={p.script}({p.target})" for p in outline.experiment_plan))
+
+    def _ensure_diagram(self, outline: Outline, ftype: str, base_id: str, homes: tuple[str, ...], description: str) -> None:
+        """Plan one flow diagram of this type, in the first section whose name has one of `homes`, when the planner left it out."""
+        plan = outline.visualization_plan
+        # a generic hand-coded "diagram" of the same thing would be a second drawing; a repeated figure of this type a duplicate
+        word = "pipeline" if ftype == "pipeline_diagram" else "scenario"
+        drop = [v for v in plan if v.figure_type == "diagram" and word in v.description.lower()]
+        drop += [v for v in plan if v.figure_type == ftype][1:]
+        for v in drop:
+            plan.remove(v)
+            for w in outline.writing_plan:
+                w.figures = [f for f in w.figures if f != v.figure_id]
+        if any(v.figure_type == ftype for v in plan):
+            return
+        text = lambda w: (w.section_id + " " + w.title).lower()
+        home = next((w for h in homes for w in outline.writing_plan if h in text(w)), None)
+        used = {v.figure_id for v in plan}
+        fid = next(f"{base_id}{'' if i == 0 else i}" for i in range(99) if f"{base_id}{'' if i == 0 else i}" not in used)
+        plan.append(VisualizationPlan(figure_id=fid, figure_type=ftype, placement_section=home.section_id if home else "", description=description))
+        if home:
+            home.figures.append(fid)
+        self.logger.info("Planned the %s figure (%s)", ftype, fid)
 
     @staticmethod
     def _read_template(path: Path) -> str:
@@ -300,12 +371,14 @@ class OutlineAgent(BaseAgent):
             parts.extend([
                 "\n# Experimental Requirements",
                 f"Datasets: {', '.join(exp.datasets)}" if exp.datasets else "",
+                f"Dataset to be tested (named by the author; plan it only if an available script can evaluate on it, "
+                f"otherwise state it as future work): {exp.test_dataset}" if exp.test_dataset else "",
                 f"Models: {', '.join(exp.models)}" if exp.models else "",
                 f"Metrics: {', '.join(exp.metrics)}" if exp.metrics else "",
                 f"Baselines: {', '.join(exp.baselines)}" if exp.baselines else "",
                 f"Hardware: {exp.hardware}" if exp.hardware else "",
                 f"Dataset: {exp.dataset.id} (source {exp.dataset.source}, domain {exp.dataset.domain}, split {exp.dataset.split})"
-                if getattr(exp, "dataset", None) and exp.dataset.domain != "microscopy" else "",
+                if getattr(exp, "dataset", None) and exp.dataset.id else "",
                 f"Scripts directory: {exp.scripts_dir}" if exp.scripts_dir else "",
                 "Available scripts (the only valid values for \"script\"):\n"
                 + "\n".join(f"- {n}: {d}" for n, d in self._available_scripts(exp).items()),

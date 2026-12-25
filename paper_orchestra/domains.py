@@ -8,12 +8,14 @@ existed; "photos" is the chain for photographs of people or objects (a person/ba
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 # Modules the experiment scripts import; they are uploaded with them and never planned as experiments of their own.
 HELPER_SCRIPTS = {
     "train_efficientvit.py", "stain_render.py", "int8_calibration.py", "kaggle_data.py", "zenodo_data.py", "data_source.py",
     "imgprep.py", "stats_utils.py", "cvlib.py", "person_mask.py", "photo_conditions.py", "pose_audit.py",
+    "dataset_profile.py", "xai.py", "seg_postproc.py", "paired_bootstrap.py",
 }
 
 
@@ -34,6 +36,16 @@ class Domain:
     preprocess: str = "squash"  # PREPROCESS for the experiments (imgprep.py)
     show_images: bool = True  # may image montages of the data appear in the paper
     env: dict[str, str] = field(default_factory=dict)  # extra env vars for the Colab scripts
+    optional_outputs: tuple[str, ...] = ()  # outputs whose absence never fails an experiment (the scores matter more than a plot)
+    edge_auto: tuple[str, ...] = ()  # Jetson scripts added to the plan whenever a Jetson is set up (dropped otherwise)
+    edge_outputs: dict[str, list[str]] = field(default_factory=dict)  # script -> outputs written only when a Jetson is set up
+
+    def outputs_for(self, script: str, jetson: bool) -> list[str]:
+        """The files a script writes; those that exist only for the Jetson (and the sample images of a domain that never shows images) are left out when not needed."""
+        skip = set() if jetson else set(self.edge_outputs.get(script, []))
+        if not self.show_images:
+            skip |= {"dataset_samples.png"}
+        return [o for o in self.outputs.get(script, []) if o not in skip]
 
 
 MICROSCOPY = Domain(
@@ -243,10 +255,130 @@ Photographs, shortcuts and small data:
     show_images=False,
 )
 
-DOMAINS: dict[str, Domain] = {"microscopy": MICROSCOPY, "photos": PHOTOS}
+GENERIC = Domain(
+    name="generic",
+    outputs={}, targets={}, names={}, chain=(), needs={}, edge=(), required=(),
+    planner_section='''\
+No bundled experiment script covers this topic, so plan NO experiments (an empty experiment_plan) unless the
+Available scripts list below names a script that does.  Figures that need measurements are then not planned either;
+plan diagrams (pipeline, architecture) and tables of related work instead.  Do not describe results that were not measured.
+''',
+    writer_notes='''
+No experiment of this run produced measurements unless the experiment results below hold some.  Describe only what the
+results hold, state plainly that no experiment was run otherwise, and never invent numbers.
+''',
+)
+
+SEGMENTATION = Domain(
+    name="segmentation",
+    outputs={
+        "seg_benchmark.py": ["seg_results.json", "seg_comparison.png", "seg_examples.png", "split_info.json", "dataset_profile.json",
+                             "dataset_profile.png", "dataset_samples.png", "xai_maps.png", "edge_pack.zip", "paired_results.json",
+                             "paired_dice_table.tex"],
+        "seg_edge_benchmark.py": ["seg_edge_results.json"],
+    },
+    targets={"seg_benchmark.py": "colab", "seg_edge_benchmark.py": "jetson"},
+    names={
+        "seg_benchmark.py": "Profile the dataset, compare segmentation models, explain them (Grad-CAM) and export them for the Jetson",
+        "seg_edge_benchmark.py": "Run the exported models on the Jetson in TensorRT FP32, FP16 and INT8",
+    },
+    chain=("seg_benchmark.py",),
+    needs={"seg_edge_benchmark.py": ("seg_benchmark.py",)},
+    edge=(),
+    edge_auto=("seg_edge_benchmark.py",),
+    optional_outputs=("seg_comparison.png", "seg_examples.png", "dataset_profile.json", "dataset_profile.png", "dataset_samples.png",
+                      "xai_maps.png", "edge_pack.zip"),
+    edge_outputs={"seg_benchmark.py": ["edge_pack.zip"]},
+    required=("seg_benchmark.py",),
+    figures={
+        "data_profile": ("seg_benchmark.py", "Dataset overview: images per class, image sizes, brightness and the share of the image covered by the annotation, per class."),
+        "data_samples": ("seg_benchmark.py", "Sample images of each class with the ground-truth outline."),
+        "seg_comparison": ("seg_benchmark.py", "Dice and IoU of each segmentation model on the held-out test images, with 95% bootstrap intervals over images."),
+        "seg_examples": ("seg_benchmark.py", "Test images with the ground-truth mask and the mask predicted by each model."),
+        "xai_maps": ("seg_benchmark.py", "Explanation maps (Grad-CAM, EigenCAM for YOLO) of each architecture on the same test images; the white outline is the ground-truth lesion."),
+        "edge_bench": ("seg_edge_benchmark.py", "Dice and latency of each model on the Jetson Orin Nano in TensorRT FP32, FP16 and INT8."),
+    },
+    planner_section='''\
+Result figures are drawn from the measurements, so name the experiment that produces the data in the figure's
+"data_source" (e.g. "exp1") and use these figure_types:
+  data_profile     dataset overview: images per class, sizes, brightness, annotated area            (needs seg_benchmark.py)
+  data_samples     sample images of each class with the ground-truth outline                        (same experiment)
+  seg_comparison   Dice and IoU of every model on the test images, with intervals                   (same experiment)
+  seg_examples     test images with the ground-truth and the predicted masks                         (same experiment)
+  xai_maps         Grad-CAM / EigenCAM maps of every architecture on the same test images           (same experiment)
+  edge_bench       Dice and latency per model in TensorRT FP32/FP16/INT8 on the Jetson              (needs seg_edge_benchmark.py)
+Plan exactly one Colab experiment: seg_benchmark.py "colab", expected_outputs ["seg_results.json", "seg_comparison.png",
+"seg_examples.png", "split_info.json", "dataset_profile.json", "dataset_profile.png", "dataset_samples.png", "xai_maps.png"].
+It profiles the dataset, downloads and splits it, trains or prompts every requested model, explains each model, and (with a Jetson)
+exports them, all in ONE Colab session, so no other Colab experiment is needed and no experiment depends on another.
+When the requirements list a Jetson, also plan seg_edge_benchmark.py "jetson", depends_on the Colab experiment,
+expected_outputs ["seg_edge_results.json"]; without a Jetson, plan no edge experiment and no edge_bench figure.
+Plan the figures above, one of each, in the methodology/experiments/results sections: the dataset figures go with the dataset
+description, the explanation figure with the discussion of what the models look at.  The methodology section has a "Dataset"
+subsection (classes, counts, sizes, annotation statistics, the split) written from the dataset profile.
+''',
+    writer_notes='''
+Segmentation benchmark:
+- "method_facts" says exactly what was done (split, optimiser, loss, augmentation, initialisation of each model, metrics, what was
+  NOT done).  Describe the method only from it: never add a training detail, augmentation, loss, fine-tuning (LoRA or any other),
+  metric or experiment that it does not list, and say plainly what its "not_done" list names when it matters.
+- "requested_models" lists what the author asked for and "models_missing" what produced no result; state any missing model in
+  the paper (as not evaluated, with the reason in its "error") and never write as if it had been compared.
+- "split_info" says how the images were split and how many fall in train, validation and test, and whether images of one
+  subject or scan can fall on both sides ("split").  Report that plainly: it can inflate the scores.
+- "dataset_profile" describes the data before any model is trained: images per class and their share ("per_class"), the class
+  imbalance ("imbalance_ratio"), image sizes and formats, brightness, the area of the annotation as a share of the image (median
+  and quartiles per class), empty annotations, and the split sizes per class ("per_split").  Write a Dataset subsection from it
+  with these numbers, give the table that is provided, and refer to the sample-image figure.  Use the dataset's own class names.
+- "seg_results" holds, under "seg_models" and for each model, the Dice and IoU on the same held-out test images with 95% bootstrap
+  intervals over images, the training time, the number of parameters and whether the model was fine-tuned or prompted.  Models that
+  failed carry a "status" other than "success" and an "error"; say they failed and do not report numbers for them.
+- Compare models only when their intervals do not overlap; otherwise say the difference is not established.
+- SAM 2 appears twice: "SAM 2 (box from a predicted mask)" is end to end and may be ranked with the others; "SAM 2 (oracle box,
+  diagnostic)" is prompted with a box taken from the ground-truth mask, which the other models never see, so it is an upper bound
+  on prompting and must never be ranked against them or called an end-to-end result.
+- "xai" under each model holds the explanation method and two scores: the pointing game (the share of test images whose
+  strongest point lies inside the lesion) and the share of the map's energy inside the lesion, against "uniform_energy" (what a
+  flat map would give, i.e. the lesion's share of the image).  Energy above uniform means the model looks at the lesion more than at
+  chance.  Say which method each model used (Grad-CAM or EigenCAM: they are not the same and the maps are not directly comparable
+  across the two); a map is evidence of where the model looks, not proof that it uses that region.  Models with an
+  "xai_error" have no maps; say so.
+- "edge" under a model, and the Jetson results "seg_edge" when present: the ONNX export was checked against the PyTorch model on a few
+  test images ("onnx_check_on_colab"); on the Jetson each model ran in TensorRT FP32, FP16 and INT8 ("precisions") with Dice and IoU
+  against the ground truth, "dice_change_vs_fp32", latency (client mean, p50, p95 in ms), frames per second and engine size.  INT8
+  is INT8 with an FP16 fallback, calibrated on training images only.  Models in "skipped" were not run on the Jetson, for the reason given.
+  Without "seg_edge" no model was run on the Jetson: say so and do not claim any edge result.
+- Use the dataset's own name and class names; never describe images or cells that are not in this dataset.
+''',
+    preprocess="squash",
+    env={},
+)
+
+DOMAINS: dict[str, Domain] = {"microscopy": MICROSCOPY, "photos": PHOTOS, "segmentation": SEGMENTATION, "generic": GENERIC}
+
+_ROUTES = (  # first match wins: (domain, pattern over the lower-cased title, dataset lines and model names)
+    ("segmentation", r"segment|\bmasks?\b|deeplab|u-?net|\bsam ?2?\b|segment anything|yolo\w*-?seg|mask r-?cnn|\bdice\b"),
+    ("microscopy", r"leukemi|lymphoblastic|blood smear|romanowsky"),
+    ("photos", r"\bphotos?\b|photograph"),
+)
+
+
+def resolve_domain(name: str, *texts: str) -> str:
+    """The recipe named by the form, or, for "auto"/empty, the one the title, dataset and methods point to.
+
+    Nothing matching means "generic" (no bundled experiments): never the leukemia recipe, which runs only when asked
+    for by name or when the text is about leukemia.
+    """
+    if name in DOMAINS:
+        return name
+    blob = " ".join(texts).lower()
+    for domain, pattern in _ROUTES:
+        if re.search(pattern, blob):
+            return domain
+    return "generic"
 
 
 def domain_of(exp) -> Domain:
-    """The recipe for the experiment requirements (microscopy when the form names none)."""
-    name = getattr(getattr(exp, "dataset", None), "domain", "") or "microscopy"
-    return DOMAINS.get(name, MICROSCOPY)
+    """The recipe for the experiment requirements ("generic", with no experiments, when the form names none)."""
+    name = getattr(getattr(exp, "dataset", None), "domain", "") or "generic"
+    return DOMAINS.get(name, GENERIC)

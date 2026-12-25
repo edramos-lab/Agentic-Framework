@@ -226,6 +226,37 @@ def training_curves(metrics: dict, out: Path) -> None:
     plt.close(fig)
 
 
+def seg_edge_bars(metrics: dict, out: Path) -> None:
+    """Dice and latency of each model in TensorRT FP32 / FP16 / INT8 on the Jetson."""
+    edge = {k: v for k, v in (metrics.get("seg_edge") or {}).items()
+            if any(r.get("status") == "success" for r in v.get("precisions", {}).values())}
+    if not edge:
+        raise NoData("no TensorRT result to draw")
+    import matplotlib.pyplot as plt
+
+    precisions = [q for q in ("fp32", "fp16", "int8") if any(q in v["precisions"] for v in edge.values())]
+    fig, ax = plt.subplots(1, 2, figsize=(7.2, 2.8))
+    width = 0.8 / len(precisions)
+    for j, q in enumerate(precisions):
+        xs = [i + (j - (len(precisions) - 1) / 2) * width for i in range(len(edge))]
+        ok = [v["precisions"].get(q, {}) for v in edge.values()]
+        dice = [r["dice"]["mean"] if r.get("status") == "success" else 0 for r in ok]
+        err = [[r["dice"]["mean"] - r["dice"]["ci_low"] if r.get("status") == "success" else 0 for r in ok],
+               [r["dice"]["ci_high"] - r["dice"]["mean"] if r.get("status") == "success" else 0 for r in ok]]
+        ax[0].bar(xs, dice, width, yerr=err, capsize=2, label=q.upper())
+        ax[1].bar(xs, [r.get("client_mean_ms", 0) if r.get("status") == "success" else 0 for r in ok], width, label=q.upper())
+    for a, title in zip(ax, ("Dice on the test images", "latency per image (ms)")):
+        a.set_xticks(range(len(edge)))
+        a.set_xticklabels([pretty(k) for k in edge], fontsize=7)
+        a.set_title(title, fontsize=8)
+        a.tick_params(axis="y", labelsize=7)
+    ax[0].set_ylim(0, 1)
+    ax[0].legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(out, bbox_inches="tight")
+    plt.close(fig)
+
+
 # figure_type -> (renderer, test for "this experiment's metrics can feed it")
 RENDERERS: dict[str, tuple[Callable[[dict, Path], None], Callable[[dict], bool]]] = {
     "confusion_matrix": (confusion_matrices, lambda m: any(
@@ -238,4 +269,5 @@ RENDERERS: dict[str, tuple[Callable[[dict, Path], None], Callable[[dict], bool]]
 }
 RENDERERS["training_curves_baseline"] = RENDERERS["training_curves"]
 RENDERERS["shortcut_probe"] = RENDERERS["morphology_probe"]  # the photographs domain's name for the same chart
+RENDERERS["edge_bench"] = (seg_edge_bars, lambda m: bool(m.get("seg_edge")))
 RENDERERS["cv_comparison"] = (cv_comparison, lambda m: bool(m.get("backbones")))

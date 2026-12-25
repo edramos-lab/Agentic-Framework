@@ -40,7 +40,8 @@ def disable_unused_bibliography(latex: str) -> str:
 
 
 _PUNCTUATION = {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "--", "\u2014": "---", "\u2212": "-",
-                "\u2018": "`", "\u2019": "'", "\u201c": "``", "\u201d": "''", "\u00a0": " ", "\u2009": " ", "\u200b": ""}
+                "\u2018": "`", "\u2019": "'", "\u201c": "``", "\u201d": "''", "\u00a0": " ", "\u2009": " ", "\u200b": "", "\u202f": " ", "\u2002": " ", "\u2003": " ",
+                "\u2007": " ", "\u2008": " ", "\u200a": " "}
 
 
 def latex_safe(text: str) -> str:
@@ -58,9 +59,17 @@ def latex_safe(text: str) -> str:
     return "".join(out)
 
 
+def typeset_safe(text: str) -> str:
+    """Replace typographic punctuation and spaces pdflatex cannot read (U+202F, U+2212, ...) by their plain forms; nothing else changes."""
+    return "".join(_PUNCTUATION.get(ch, ch) for ch in text)
+
+
 def escape_bibtex(value: str) -> str:
-    """Escape the characters that break a BibTeX text field (& % #), keeping existing escapes, and make it pdflatex-safe."""
-    return re.sub(r"(?<!\\)([&%#])", r"\\\1", latex_safe(value))
+    """Escape the characters that break a BibTeX text field (& % # and a bare _), keeping existing escapes and math, and make it pdflatex-safe."""
+    parts = latex_safe(value).split("$")  # even parts are text, odd parts are inside $...$ and keep their _
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"(?<!\\)([&%#_])", r"\\\1", parts[i])
+    return "$".join(parts)
 
 
 def drop_unreadable_entries(bib: str) -> str:
@@ -71,6 +80,17 @@ def drop_unreadable_entries(bib: str) -> str:
         return m.group(0) if letters >= 8 else ""
 
     return re.sub(r"@\w+\{[^,\s]+,.*?\n\}\n?", keep, bib, flags=re.S)
+
+
+def pin_figures(latex: str) -> tuple[str, int]:
+    """Give every single-column figure the placement [H] (the figure stays where the text puts it) and load the float package.
+
+    figure* cannot take [H], so it keeps its own placement.  Returns the source and the number of figures changed.
+    """
+    latex, n = re.subn(r"\\begin\{figure\}(?:\[[^\]]*\])?", lambda m: "\\begin{figure}[H]" if m.group(0) != "\\begin{figure}[H]" else m.group(0), latex)
+    if "[H]" in latex and not re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*\bfloat\b[^}]*\}", latex):
+        latex = re.sub(r"(\\documentclass(?:\[[^\]]*\])?\{[^}]*\}[^\n]*\n)", lambda m: m.group(1) + "\\usepackage{float}\n", latex, count=1)
+    return latex, n
 
 
 _FLOAT = re.compile(r"\\begin\{(figure\*?|table\*?)\}.*?\\end\{\1\}", re.S)
@@ -236,3 +256,134 @@ def fix_undefined_refs(latex: str) -> tuple[str, dict[str, str], list[str]]:
     if remap:
         latex = _REF.sub(lambda m: f"\\{m.group(1)}{{{remap.get(m.group(2), m.group(2))}}}", latex)
     return latex, remap, unresolved
+
+
+def _tex_text(text: str) -> str:
+    """Escape the characters LaTeX reads as commands, leaving those already escaped alone."""
+    return re.sub(r"(?<!\\)([%&_#$])", r"\\\1", text)
+
+
+def ensure_figures(latex: str, figures: list[tuple[str, str, str]]) -> tuple[str, list[str]]:
+    """Make every planned figure appear with its image.
+
+    figures: (label, file stem, caption) of the figures the section's plan lists.  The writer often leaves a figure
+    environment without \\includegraphics (a "% Placeholder" comment) or skips the figure; a result figure that was drawn
+    must reach the paper, so the image is put into the environment that carries its label (or the start of its caption),
+    and a figure the text never placed is appended as an environment of its own.  Returns the source and the labels added.
+    """
+    added: list[str] = []
+    for label, stem, caption in figures:
+        if re.search(r"\\includegraphics(?:\[[^\]]*\])?\{[^}]*" + re.escape(stem) + r"\}", latex):
+            continue
+        graphic = f"\\includegraphics[width=\\columnwidth]{{{stem}}}"
+        head = re.escape(caption[:40]) if caption else None
+        fig = re.compile(r"\\begin\{(figure\*?)\}.*?\\end\{\1\}", re.S)
+        done = False
+
+        def fill(m: re.Match) -> str:
+            nonlocal done
+            body = m.group(0)
+            if done or _GRAPHIC.search(body):
+                return body
+            if f"\\label{{{label}}}" not in body and not (head and re.search(head, body)):
+                return body
+            done = True
+            body = re.sub(r"^[ \t]*%.*placeholder.*\n", "", body, flags=re.I | re.M)
+            if "\\centering" in body:
+                return body.replace("\\centering", "\\centering\n" + graphic, 1)
+            return re.sub(r"(\\begin\{figure\*?\}(?:\[[^\]]*\])?)", lambda k: k.group(1) + "\n" + graphic, body, count=1)
+
+        latex = fig.sub(fill, latex)
+        if not done:
+            latex = latex.rstrip() + (f"\n\n\\begin{{figure}}[H]\n\\centering\n{graphic}\n"
+                                      f"\\caption{{{_tex_text(caption)}}}\n\\label{{{label}}}\n\\end{{figure}}\n")
+        added.append(label)
+    return latex, added
+
+
+# ----- tables: duplicates and width ---------------------------------------------------------------------------------
+
+_TABLE = re.compile(r"\\begin\{table\*?\}.*?\\end\{table\*?\}", re.S)
+_TABULAR = re.compile(r"\\begin\{tabular\}.*?\\end\{tabular\}", re.S)
+
+
+def _table_key(table: str) -> tuple[frozenset, int]:
+    """What a table is about: the first-column cells of its body rows, and its number of columns."""
+    body = _TABULAR.search(table)
+    if not body:
+        return frozenset(), 0
+    rows = [r for r in re.split(r"\\\\", body.group(0)) if "&" in r]
+    cells = [re.sub(r"\\[a-zA-Z]+\{?|[{}$~\\]", "", r.split("&")[0]).strip().lower() for r in rows[1:]]  # row 0 is the header
+    return frozenset(c for c in cells if c), max((r.count("&") + 1 for r in rows), default=0)
+
+
+def dedupe_tables(latex: str) -> tuple[str, list[tuple[str, str]]]:
+    """Remove a table that repeats an earlier one under another label (the writer types its own copy of a table the experiment
+    step already supplies).  Two tables repeat each other when at least 3 body rows carry the same row labels (Jaccard >= 0.75).
+    The one with more columns is kept; references to the removed label are pointed at the kept one.
+
+    Returns the new source and [(removed label, kept label), ...]."""
+    tables = list(_TABLE.finditer(latex))
+    info = []
+    for m in tables:
+        key, cols = _table_key(m.group(0))
+        label = re.search(r"\\label\{([^}]*)\}", m.group(0))
+        info.append((m, key, cols, label.group(1) if label else ""))
+    drop: dict[int, int] = {}
+    for i, (_, ki, ci, _) in enumerate(info):
+        for j in range(i):
+            if j in drop or i in drop:
+                continue
+            kj = info[j][1]
+            if len(ki) >= 3 and len(kj) >= 3 and len(ki & kj) / len(ki | kj) >= 0.75:
+                loser, winner = (i, j) if ci <= info[j][2] else (j, i)
+                drop[loser] = winner
+    removed = []
+    for loser, winner in sorted(drop.items(), reverse=True):
+        m = info[loser][0]
+        latex = latex[:m.start()] + latex[m.end():]
+        removed.append((info[loser][3], info[winner][3]))
+    for old, new in removed:
+        if old and new:
+            latex = re.sub(r"(\\(?:auto|c|C)?ref\{)" + re.escape(old) + r"\}", lambda mm: mm.group(1) + new + "}", latex)
+    return latex, removed
+
+
+def fit_floats(latex: str) -> tuple[str, int]:
+    """Keep every table and figure inside its column, so nothing overlaps the neighbouring column or the margin.
+
+    A single-column float cannot hold \\textwidth: its images get \\columnwidth.  A tabular is wrapped in an adjustbox that only
+    shrinks it (max width), never stretches it; a starred float (two columns wide) fits \\textwidth.  The adjustbox package is added
+    to the preamble when a table needed it.  Returns the new source and how many floats were changed."""
+    changed = 0
+
+    def fit(m: re.Match) -> str:
+        nonlocal changed
+        env, text = m.group(1), m.group(0)
+        wide = env.endswith("*")
+        width = r"\textwidth" if wide else r"\columnwidth"
+        new = text
+        if not wide:
+            new = re.sub(r"(\\includegraphics\[[^\]]*?)\\textwidth", lambda g: g.group(1) + "\\columnwidth", new)
+        if "adjustbox" not in new and "resizebox" not in new:  # a table, or a tabular the writer put inside a figure
+            new = _TABULAR.sub(lambda t: "\\begin{adjustbox}{max width=" + width + "}\n" + t.group(0) + "\n\\end{adjustbox}", new)
+            # a table the experiment step wrote to its own file is read in with \\input: its tabular is not in this text
+            new = re.sub(r"^([ \t]*)(\\input\{[^}]*\})[ \t]*$", lambda t: t.group(1) + "\\begin{adjustbox}{max width=" + width + "}" + t.group(2) + "\\end{adjustbox}", new, flags=re.M)
+        if new != text:
+            changed += 1
+        return new
+
+    out = _FLOAT.sub(fit, latex)
+
+    def wrap_input(line: str) -> str:
+        nonlocal changed
+        if "\\input{" in line and "adjustbox" not in line and not line.lstrip().startswith("%"):
+            changed += 1
+            return re.sub(r"\\input\{[^}]*\}", lambda t: "\\begin{adjustbox}{max width=\\columnwidth}" + t.group(0) + "\\end{adjustbox}", line)
+        return line
+
+    head, sep, body = out.partition("\\begin{document}")  # a table read in with \input outside any float is as wide as its file
+    out = head + sep + "\n".join(wrap_input(l) for l in body.split("\n"))
+    if "{adjustbox}" in out and not re.search(r"\\usepackage(?:\[[^\]]*\])?\{[^}]*adjustbox[^}]*\}", out):
+        out = out.replace("\\begin{document}", "\\usepackage{adjustbox}\n\\begin{document}", 1)
+    return out, changed

@@ -76,16 +76,17 @@ class JetsonInput(BaseModel):
 
 
 class DatasetInput(BaseModel):
-    """The dataset section of the form; the defaults are the leukemia study, so a request without it is unchanged."""
-    domain: str = "microscopy"  # which experiment recipe runs: microscopy | photos
+    """The dataset section of the form; with none named nothing is assumed (the recipe is picked from the title and methods)."""
+    domain: str = "auto"  # which experiment recipe runs: auto | microscopy | photos | segmentation | generic
     source: str = "kaggle"  # kaggle | zenodo | local
-    id: str = "mehradaria/leukemia"  # Kaggle slug or Zenodo record id
+    id: str = ""  # Kaggle slug or Zenodo record id
     split: str = "official"  # official | random
     group_regex: str = ""  # what in a file name is the capture session or subject (default: a date)
 
 
 class ExperimentInput(BaseModel):
     datasets: list[str] = Field(default_factory=list)
+    test_dataset: str = ""  # optional free text: the dataset to be tested (e.g. an external set)
     models: list[str] = Field(default_factory=list)
     metrics: list[str] = Field(default_factory=list)
     baselines: list[str] = Field(default_factory=list)
@@ -113,7 +114,7 @@ class PipelineStartRequest(BaseModel):
     guideline: GuidelineInput
     llm: LLMInput = Field(default_factory=LLMInput)
     experiment_requirements: ExperimentInput | None = None
-    latex_template_filename: str = "template.tex"
+    latex_template_filename: str = ""  # empty: the bundled examples/inputs/template.tex
     style_samples_filename: str = ""  # an uploaded file of the author's own prose, for the writing agent
     max_parallel: int = 3
     refinement_max_cycles: int = 3

@@ -7,6 +7,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc g++ openssh-client && \
     rm -rf /var/lib/apt/lists/*
 
+# LaTeX, so the refinement step can build the PDF and look for tables that overlap their column (IEEEtran is in texlive-publishers,
+# adjustbox in texlive-latex-extra, bibtex in texlive-binaries)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    texlive-latex-base texlive-latex-recommended texlive-latex-extra texlive-fonts-recommended \
+    texlive-publishers texlive-science texlive-bibtex-extra && \
+    rm -rf /var/lib/apt/lists/*
+
 # Install Python deps
 COPY web/backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt

@@ -7,11 +7,14 @@ until the gains stop (or max cycles reached).
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from ..base_agent import BaseAgent
-from ..utils.latex import dedupe_floats, disable_unused_bibliography, restrict_citations, strip_fences
+from ..utils.overleaf import inline_tables
+from ..utils.latex import dedupe_floats, dedupe_tables, disable_unused_bibliography, fit_floats, restrict_citations, strip_fences, typeset_safe
+from ..utils.audit import audit_claims, drop_style_leaks, fix_numbers
 from ..models import (
     ManuscriptDraft,
     PipelineState,
@@ -101,6 +104,7 @@ class RefinementAgent(BaseAgent):
             if cycle < self.max_cycles:  # Don't refine after last review
                 try:
                     current_latex = self._refine(current_latex, score, self._valid_keys(state))
+                    current_latex = self._audit(current_latex, state)  # a reviewer's suggestion can add a claim no experiment made
                 except Exception as exc:
                     self.logger.error("  Refinement failed (%s); keeping the previous version.", str(exc)[:200])
                     stopped_reason = "error"
@@ -121,6 +125,21 @@ class RefinementAgent(BaseAgent):
             stopped_reason=stopped_reason,
         )
         return state
+
+    def _audit(self, latex: str, state: PipelineState) -> str:
+        latex, leaked = drop_style_leaks(latex, state, self.config.get("style_samples_path"))
+        for x in leaked:
+            self.logger.warning("  Removed a sentence taken from the writing samples (%s): %s", x["claim"], x["sentence"][:120])
+        results = state.experiment_output.results if state.experiment_output else []
+        if not results:
+            return latex
+        latex, removed = audit_claims(latex, results)
+        for x in removed:
+            self.logger.warning("  Removed an unsupported claim (%s): %s", x["claim"], x["sentence"][:120])
+        latex, corrected = fix_numbers(latex, results)
+        for c in corrected:
+            self.logger.warning("  Corrected a number: %s %s -> %s %s", c["was"], c["unit"], c["now"], c["unit"])
+        return latex
 
     # ----- refinement --------------------------------------------------------
 
@@ -169,34 +188,63 @@ class RefinementAgent(BaseAgent):
         latex, dupes = dedupe_floats(latex)
         if dupes:
             self.logger.warning("Removed %d duplicated figure/table environment(s)", dupes)
-        return disable_unused_bibliography(latex)
+        latex = inline_tables(latex, self.agent_dir.parent)
+        latex, repeated = dedupe_tables(latex)
+        for gone, kept in repeated:
+            self.logger.warning("Removed table %s: it repeats %s", gone or "(no label)", kept or "(no label)")
+        latex, _ = fit_floats(latex)
+        return typeset_safe(disable_unused_bibliography(latex))
 
     # ----- PDF compilation ---------------------------------------------------
 
+    OVERFULL = re.compile(r"Overfull \\hbox \(([\d.]+)pt too wide\) (?:in paragraph at lines|detected at line|in alignment at lines) (\d+)")
+
     def _compile_pdf(self, tex_path: Path) -> Path | None:
-        """Try to compile LaTeX to PDF using pdflatex or latexmk."""
-        import subprocess
+        """Compile the paper the way Overleaf would: the same package (main.tex, references.bib, figures/) in a scratch folder.
+
+        Compiling the manuscript where it sits would not find the figures.  Returns the PDF, copied next to the manuscript, or None
+        when there is no LaTeX compiler or the build produced nothing.  The log is searched for boxes wider than their column (a table
+        or figure that overlaps its neighbour); they are logged and written to layout_report.json."""
+        import io
         import shutil
+        import subprocess
+        import tempfile
+        import zipfile
 
+        from ..utils.overleaf import build_overleaf_zip
+
+        if not shutil.which("pdflatex"):
+            self.logger.warning("  No LaTeX compiler available — PDF not generated.")
+            return None
         pdf_path = tex_path.with_suffix(".pdf")
-
-        for compiler in ["latexmk -pdf -interaction=nonstopmode", "pdflatex -interaction=nonstopmode"]:
-            cmd_parts = compiler.split()
-            if not shutil.which(cmd_parts[0]):
-                continue
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            zipfile.ZipFile(io.BytesIO(build_overleaf_zip(tex_path.parent.parent, tex_path.read_text(encoding="utf-8")))).extractall(work)
+            steps = [["pdflatex", "-interaction=nonstopmode", "main.tex"], ["bibtex", "main"],
+                     ["pdflatex", "-interaction=nonstopmode", "main.tex"], ["pdflatex", "-interaction=nonstopmode", "main.tex"]]
             try:
-                subprocess.run(
-                    [*cmd_parts, str(tex_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    cwd=tex_path.parent,
-                )
-                if pdf_path.exists():
-                    self.logger.info("  PDF compiled: %s", pdf_path)
-                    return pdf_path
+                for cmd in steps:
+                    if shutil.which(cmd[0]):
+                        subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=work)
             except Exception as exc:
-                self.logger.warning("  PDF compilation failed with %s: %s", cmd_parts[0], exc)
-
-        self.logger.warning("  No LaTeX compiler available — PDF not generated.")
-        return None
+                self.logger.warning("  PDF compilation failed: %s", exc)
+            log = (work / "main.log").read_text(errors="replace") if (work / "main.log").exists() else ""
+            if (work / "main.pdf").exists():
+                shutil.copy(work / "main.pdf", pdf_path)
+                self.logger.info("  PDF compiled: %s", pdf_path)
+            else:
+                self.logger.warning("  The LaTeX build produced no PDF: %s", "; ".join(re.findall(r"^! .*$", log, re.M)[:3]))
+            (tex_path.parent / "main.log").write_text(log, encoding="utf-8")
+        wide = [{"too_wide_pt": float(w), "line": int(n)} for w, n in self.OVERFULL.findall(log) if float(w) > 5]
+        undefined = sorted(set(re.findall(r"Reference `([^']*)' on page", log)) | set(re.findall(r"Citation `([^']*)' on page", log)))
+        errors = sorted(set(re.findall(r"^! (.*)$", log, re.M)))
+        report = {"latex_errors": errors, "boxes_wider_than_column": wide, "undefined_references": undefined}
+        (tex_path.parent / "layout_report.json").write_text(json.dumps(report, indent=2))
+        if wide:
+            self.logger.warning("  %d box(es) wider than their column by more than 5 pt (a table or figure may overlap): %s", len(wide),
+                                ", ".join(f"line {x['line']} (+{x['too_wide_pt']:.0f}pt)" for x in wide[:6]))
+        if errors:
+            self.logger.warning("  LaTeX reported %d error(s) in the build: %s", len(errors), "; ".join(e[:70] for e in errors[:5]))
+        if undefined:
+            self.logger.warning("  Undefined references or citations in the build: %s", ", ".join(undefined[:8]))
+        return pdf_path if pdf_path.exists() else None

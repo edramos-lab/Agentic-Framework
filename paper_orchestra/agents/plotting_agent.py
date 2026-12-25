@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..base_agent import BaseAgent
 from ..models import ExperimentResult, GeneratedFigure, PipelineState, VisualizationPlan
+from ..utils import diagram
 from ..utils.figures import RENDERERS, NoData
 from ..utils.metrics import compact_metrics
 
@@ -42,6 +43,35 @@ Rules:
 """
 
 MAX_ATTEMPTS = 3
+
+SCENARIO_PROMPT = """\
+You describe ONE realistic scenario of use of the paper's method as a flow diagram, left to right: who or what provides
+the input, where the method runs, what it returns, and who acts on it.  Return ONLY JSON:
+{"nodes": [{"id": "n1", "label": "<=6 words", "kind": "data|process|model|eval|output"}],
+ "edges": [{"from": "n1", "to": "n2", "label": "<=3 words or empty"}]}
+Rules:
+1. The method steps must be the models, device and outputs the paper itself uses (given below).  Add only the people and
+   systems around them that the application domain needs (for example the person who captures the input and the person
+   who reads the result).
+2. Show the device only if the text says one is used for deployment.  No accuracy, latency or clinical-benefit claim and
+   no number in any label: this is a proposed scenario, not a result.
+3. 5 to 9 nodes, one main path, at most one branch; every node on an edge.
+   kind: data = input and who provides it, process = preprocessing or the device, model = the model, eval = the check by
+   a person or a quality gate, output = what is delivered and to whom.
+"""
+
+DIAGRAM_PROMPT = """\
+You describe the proposed method of a paper as a flow diagram.  Return ONLY JSON:
+{"nodes": [{"id": "n1", "label": "<=6 words", "kind": "data|process|model|eval|output"}],
+ "edges": [{"from": "n1", "to": "n2", "label": "<=3 words or empty"}]}
+Rules:
+1. Use only steps the methodology below states: its data, split, training, models, evaluation, explanation and deployment
+   steps.  Never add a step, model, metric or number that the text does not give.
+2. 6 to 12 nodes; every node on an edge; the longest path at most 7 steps; branches allowed (one input, several models,
+   which then join in evaluation).  Short labels, no sentences.
+3. kind: data = datasets and splits, process = preprocessing/export/calibration, model = trained or prompted models,
+   eval = metrics, statistics and explanation analysis, output = the results delivered.
+"""
 
 
 class PlottingAgent(BaseAgent):
@@ -114,6 +144,8 @@ class PlottingAgent(BaseAgent):
     # figure_type -> the image the experiment's own script rendered, which is used as it is
     ARTIFACT_FIGURES = {"morphology_examples": "probe_examples.png", "dataset_stats": "dataset_stats.png",
                         "augmentation_examples": "augmentation_examples.png",
+                        "seg_comparison": "seg_comparison.png", "seg_examples": "seg_examples.png",
+                        "data_profile": "dataset_profile.png", "data_samples": "dataset_samples.png", "xai_maps": "xai_maps.png",
                         "dataset_audit": "dataset_audit.png", "pose_audit": "pose_audit.png", "pose_benchmark": "pose_benchmark.png"}  # statistics only: no photograph is ever drawn
 
     def _copy_artifact_figure(self, spec: VisualizationPlan, state: PipelineState) -> GeneratedFigure | None:
@@ -131,7 +163,40 @@ class PlottingAgent(BaseAgent):
         self.logger.warning("Figure %s skipped: no %s from a successful experiment.", spec.figure_id, wanted)
         return None
 
+    def _render_pipeline(self, spec: VisualizationPlan, state: PipelineState, prompt: str = DIAGRAM_PROMPT) -> GeneratedFigure | None:
+        """A flow diagram (methodology, or a scenario of use): the model lists the steps and arrows, code draws the PDF and a draw.io file."""
+        idea = state.inputs.idea
+        text = "\n".join(p for p in (f"Title: {idea.title}", f"Methodology: {idea.methodology_sketch}", f"Figure: {spec.description}") if p)
+        exp = state.inputs.experiment_requirements
+        if exp and exp.models:
+            text += "\nModels: " + ", ".join(exp.models)
+        if exp and exp.dataset and exp.dataset.id:
+            text += f"\nDataset: {exp.dataset.id} (domain {exp.dataset.domain})"
+        if exp:
+            text += "\nDeployment device: " + (f"Jetson Orin Nano (edge)" if exp.jetson.host else "none stated")
+        if state.inputs.idea.abstract_draft:
+            text += f"\nAbstract: {state.inputs.idea.abstract_draft[:1200]}"
+        error = ""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                clean = diagram.validate(self._prompt_json(prompt, text + (f"\nYour previous spec was rejected: {error}\n" if error else ""), max_tokens=2048))
+                break
+            except (diagram.BadSpec, ValueError, AttributeError) as exc:  # BadSpec, or JSON the model could not produce
+                error = str(exc)[:300]
+                self.logger.warning("Figure %s spec rejected (attempt %d/%d): %s", spec.figure_id, attempt, MAX_ATTEMPTS, error)
+        else:
+            return None
+        out_path = self.agent_dir / f"{spec.figure_id}.pdf"
+        diagram.render_pdf(clean, out_path)
+        (self.agent_dir / f"{spec.figure_id}.drawio").write_text(diagram.to_drawio(clean), encoding="utf-8")
+        (self.agent_dir / f"{spec.figure_id}.diagram.json").write_text(json.dumps(clean, indent=2), encoding="utf-8")
+        return GeneratedFigure(figure_id=spec.figure_id, file_path=out_path, caption=spec.description, label=f"fig:{spec.figure_id}")
+
     def _generate_figure(self, spec: VisualizationPlan, state: PipelineState) -> GeneratedFigure | None:
+        if spec.figure_type == "pipeline_diagram":
+            return self._render_pipeline(spec, state)
+        if spec.figure_type == "usage_scenario":
+            return self._render_pipeline(spec, state, SCENARIO_PROMPT)
         if spec.figure_type in RENDERERS:
             return self._render_measured(spec, state)
         if spec.figure_type in self.ARTIFACT_FIGURES:

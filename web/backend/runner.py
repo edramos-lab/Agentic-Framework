@@ -140,7 +140,7 @@ def _run_pipeline(run_id: str, req: PipelineStartRequest) -> None:
         key_name = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY"}.get(req.llm.provider)
         if key_name is None:
             raise ValueError(f"unknown LLM provider {req.llm.provider!r}")
-        api_key = vault.get(key_name) or ""
+        api_key = vault.get(key_name) or os.environ.get(key_name, "")
         llm = LLMClient(
             provider=req.llm.provider,
             model=req.llm.model,
@@ -168,16 +168,20 @@ def _run_pipeline(run_id: str, req: PipelineStartRequest) -> None:
             sections_required=req.guideline.sections_required,
         )
 
-        # Template — look in uploads first, then examples
-        template_path = settings.uploads_dir / req.latex_template_filename
-        if not template_path.exists():
-            template_path = Path("examples/inputs") / req.latex_template_filename
+        # Template — the bundled one unless the form names an upload.  An upload called template.tex (an earlier paper)
+        # must not shadow the bundled file: the agents read the template text and would copy its content.
+        template_path = Path("examples/inputs/template.tex")
+        if req.latex_template_filename:
+            template_path = settings.uploads_dir / req.latex_template_filename
+            if not template_path.exists():
+                template_path = Path("examples/inputs") / req.latex_template_filename
 
         exp_reqs = None
         if req.experiment_requirements:
             er = req.experiment_requirements
             exp_reqs = ExperimentRequirements(
                 datasets=er.datasets,
+                test_dataset=er.test_dataset.strip(),
                 models=er.models,
                 metrics=er.metrics,
                 baselines=er.baselines,
@@ -211,6 +215,7 @@ def _run_pipeline(run_id: str, req: PipelineStartRequest) -> None:
         output_dir = settings.runs_dir / run_id
         output_dir.mkdir(parents=True, exist_ok=True)
         run.output_dir = str(output_dir)
+        (output_dir / "request.json").write_text(req.model_dump_json(indent=2))  # what the form actually sent (keeps a dropped field traceable)
 
         # Build the orchestrator with a status callback
         def on_agent_event(agent_name: str, event: str, detail: str = ""):
@@ -229,6 +234,7 @@ def _run_pipeline(run_id: str, req: PipelineStartRequest) -> None:
             samples = settings.uploads_dir / Path(req.style_samples_filename).name
             if samples.exists():
                 overrides["writing"] = {"style_samples_path": str(samples)}
+                overrides["refinement"]["style_samples_path"] = str(samples)  # the refinement step checks the paper for text copied from it
             else:
                 _emit(run_id, {"type": "log", "message": f"Style samples not found: {samples.name}"})
 
@@ -303,7 +309,7 @@ def _jetson_config(er) -> JetsonConfig:
     cfg = JetsonConfig(**er.jetson.model_dump())
     from paper_orchestra.domains import DOMAINS
 
-    preprocess = DOMAINS.get(er.dataset.domain, DOMAINS["microscopy"]).preprocess
+    preprocess = DOMAINS.get(er.dataset.domain, DOMAINS["generic"]).preprocess
     if preprocess != "squash":  # the Jetson must prepare images the way the trainer did (letterbox for photographs)
         cfg.env_vars["PREPROCESS"] = preprocess
     if er.colab.enabled:  # Colab trains the model and the data come from Kaggle through it, not from the Jetson's copy

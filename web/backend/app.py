@@ -124,7 +124,7 @@ async def list_uploads() -> list[dict]:
 async def pipeline_start(req: PipelineStartRequest) -> dict:
     """Start a new pipeline run. Returns immediately with the run_id."""
     er = req.experiment_requirements
-    if er and (er.dataset.domain not in DOMAINS or er.dataset.source not in ("kaggle", "zenodo", "local")):
+    if er and (er.dataset.domain not in (*DOMAINS, "auto") or er.dataset.source not in ("kaggle", "zenodo", "local")):
         raise HTTPException(400, f"unknown dataset domain {er.dataset.domain!r} or source {er.dataset.source!r}; "
                                  f"domains: {', '.join(DOMAINS)}; sources: kaggle, zenodo, local")
     if er and er.reuse_run_id:

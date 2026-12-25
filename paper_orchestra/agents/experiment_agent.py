@@ -43,6 +43,15 @@ from ..models import (
 )
 
 
+def _external_dataset(text: str) -> tuple[str, str] | None:
+    """(source, id) from the form's "Dataset to be tested" text ("BUS-BRA (Zenodo: 8231412)", "Kaggle: owner/name"), else None."""
+    import re
+
+    zenodo = re.search(r"zenodo[:\s]+(?:record\s*)?(\d+)", text, re.I)
+    kaggle = re.search(r"kaggle[:\s]+([\w.-]+/[\w.-]+)", text, re.I)
+    return ("zenodo", zenodo.group(1)) if zenodo else ("kaggle", kaggle.group(1)) if kaggle else None
+
+
 class ExperimentAgent(BaseAgent):
     name = "ExperimentAgent"
 
@@ -55,6 +64,8 @@ class ExperimentAgent(BaseAgent):
 
         exp_reqs = state.inputs.experiment_requirements
         self._dataset = exp_reqs.dataset if exp_reqs else None
+        self._test_dataset = (exp_reqs.test_dataset if exp_reqs else "") or ""
+        self._models = list(exp_reqs.models) if exp_reqs else []
         self._domain = domain_of(exp_reqs)
         timeout = exp_reqs.timeout_minutes * 60 if exp_reqs else 7200
         colab_cfg = exp_reqs.colab if exp_reqs else ColabConfig()
@@ -63,6 +74,7 @@ class ExperimentAgent(BaseAgent):
         default_target = exp_reqs.backend if exp_reqs else "colab"
 
         ordered = self._topological_sort(state.outline.experiment_plan)
+        self._plans = ordered
         reused = self._reuse_results(ordered, Path(exp_reqs.reuse_run_dir), colab_cfg, default_target, set(exp_reqs.reuse_rerun)) \
             if exp_reqs and exp_reqs.reuse_run_dir else {}
         targets = {p.experiment_id: (p.target or default_target) for p in ordered if p.experiment_id not in reused}
@@ -127,8 +139,11 @@ class ExperimentAgent(BaseAgent):
                 result.device = f"Google Colab {colab_cfg.gpu_type or colab_cfg.tpu_type}"
             results.append(result)
             done[plan.experiment_id] = result
+            missing = result.metrics.get("models_missing") if result.status == "success" else None
+            if missing:
+                self.logger.error("  %s finished WITHOUT a result for: %s", plan.experiment_id, ", ".join(missing))
             self.step(plan.experiment_id, plan.name, result.status, target,
-                      result.error_message[:200] if result.status == "failed" else "")
+                      result.error_message[:200] if result.status == "failed" else (f"no result for: {', '.join(missing)}" if missing else ""))
 
         if shared_session and not colab_cfg.keep_session:
             self._stop_session(shared_session)
@@ -203,6 +218,14 @@ class ExperimentAgent(BaseAgent):
         env = {"DATASET_SOURCE": d.source, "DATASET_ID": d.id, "SPLIT": d.split, "PREPROCESS": dom.preprocess, **dom.env}
         if d.group_regex:
             env["GROUP_REGEX"] = d.group_regex
+        if dom.name == "segmentation":
+            env["SEG_MODELS"] = ",".join(getattr(self, "_models", []))
+            env["SHOW_IMAGES"] = "1" if dom.show_images else "0"
+            ext = _external_dataset(getattr(self, "_test_dataset", ""))
+            if ext:  # the dataset to be tested: scored with the models trained on the main dataset, never trained on
+                env["EXTERNAL_DATASET_SOURCE"], env["EXTERNAL_DATASET_ID"] = ext
+            if any(p.script in dom.edge_auto for p in getattr(self, "_plans", [])):  # a Jetson stage follows: export the models for it
+                env["EDGE_EXPORT"] = "1"
         return env
 
     @staticmethod
@@ -351,7 +374,7 @@ class ExperimentAgent(BaseAgent):
                     raise RuntimeError(f"upload file not found: {local}")
                 self._run_cmd(
                     self._ssh_base(cfg, host, "scp") + [str(local), f"{target}:{remote_dir}/"],
-                    timeout=600, check=True,
+                    timeout=1800, check=True,
                 )
             env = " ".join(f"{k}={shlex.quote(v)}" for k, v in cfg.env_vars.items())
             args = " ".join(shlex.quote(a) for a in script_args)
@@ -519,17 +542,56 @@ class ExperimentAgent(BaseAgent):
         downloaded: list[Path] = []
         for remote_path in remote_patterns:
             local = dest_dir / Path(remote_path).name
-            cmd = ["colab", "download", "-s", session, remote_path, str(local)]
             self.logger.debug("  Downloading %s → %s", remote_path, local)
             try:
-                proc = self._run_cmd(cmd, timeout=120)
-                if proc.returncode == 0 and local.exists():
+                if self._download_big(session, remote_path, local) and local.exists():
                     downloaded.append(local)
                 else:
-                    self.logger.warning("  Download failed for %s: %s", remote_path, proc.stderr.strip()[:200])
+                    self.logger.warning("  Download failed for %s", remote_path)
             except subprocess.TimeoutExpired:
                 self.logger.warning("  Download timed out for %s", remote_path)
         return downloaded
+
+    COLAB_DOWNLOAD_CHUNK = 24 * 1024 * 1024  # one `colab download` of a file of hundreds of MB exhausts the backend's memory
+
+    def _download_big(self, session: str, remote: str, local: Path) -> bool:
+        """Download one file; a large one is cut into parts on the VM, fetched one by one and joined here."""
+        probe = (
+            "import os\n"
+            f"p = {remote!r}\n"
+            "if not os.path.isfile(p):\n"
+            "    print('MISSING')\n"
+            "else:\n"
+            "    size = os.path.getsize(p)\n"
+            f"    n = 0 if size <= {self.COLAB_DOWNLOAD_CHUNK} else -(-size // {self.COLAB_DOWNLOAD_CHUNK})\n"
+            "    with open(p, 'rb') as f:\n"
+            "        for i in range(n):\n"
+            f"            open(p + '.dlpart%03d' % i, 'wb').write(f.read({self.COLAB_DOWNLOAD_CHUNK}))\n"
+            "    print('SIZE', size, 'PARTS', n)\n"
+        )
+        r = self._colab_exec_code(session, f"probe_{local.stem}", probe, timeout=600)
+        m = re.search(r"SIZE (\d+) PARTS (\d+)", r.stdout)
+        if not m:
+            return False
+        size, n = int(m.group(1)), int(m.group(2))
+        if n == 0:
+            proc = self._run_cmd(["colab", "download", "-s", session, remote, str(local)], timeout=300)
+            return proc.returncode == 0 and local.exists()
+        with local.open("wb") as out:
+            for i in range(n):
+                part = local.with_name(f"{local.name}.dlpart{i:03d}")
+                proc = self._run_cmd(["colab", "download", "-s", session, f"{remote}.dlpart{i:03d}", str(part)], timeout=600)
+                if proc.returncode != 0 or not part.exists():
+                    return False
+                out.write(part.read_bytes())
+                part.unlink()
+        self._colab_exec_code(session, f"cleanup_{local.stem}",
+                              f"import glob, os\n[os.remove(f) for f in glob.glob({remote!r} + '.dlpart*')]\n")
+        if local.stat().st_size != size:
+            self.logger.warning("  %s: got %d bytes, expected %d", local.name, local.stat().st_size, size)
+            return False
+        self.logger.info("  Downloaded %s from Colab in %d parts (%.0f MB)", local.name, n, size / 1e6)
+        return True
 
     def _export_log(self, session: str, dest: Path) -> Path | None:
         """Export the session execution log as a markdown file."""
@@ -733,7 +795,7 @@ class ExperimentAgent(BaseAgent):
         try:
             # --- 1. Provision (or reuse shared session) ---
             if not session_name:
-                per_exp_name = f"{colab_cfg.session_name}-{plan.experiment_id}"
+                per_exp_name = f"{colab_cfg.session_name}-{plan.experiment_id}-{self.agent_dir.parent.name[-6:]}"  # a run id keeps two runs from sharing a session
                 session_name = self._provision_session(
                     colab_cfg.model_copy(update={"session_name": per_exp_name})
                 )
@@ -751,7 +813,7 @@ class ExperimentAgent(BaseAgent):
             sources = "\n".join(f.read_text(encoding="utf-8", errors="ignore")
                                for f in [script_path, *self._sibling_imports(script_path)])
             source = getattr(self._dataset, "source", "kaggle")  # a token goes only to a session whose data come from that service
-            if "kaggle_data" in sources and source == "kaggle" and os.environ.get("KAGGLE_USERNAME") and os.environ.get("KAGGLE_KEY"):
+            if ("kaggle_data" in sources or "kaggle.json" in sources) and source == "kaggle" and os.environ.get("KAGGLE_USERNAME") and os.environ.get("KAGGLE_KEY"):
                 self._upload_kaggle_token(session_name)
             if "zenodo_data" in sources and source == "zenodo" and os.environ.get("ZENODO_TOKEN"):
                 self._upload_secret_file(session_name, os.environ["ZENODO_TOKEN"], "/content/zenodo_token")
@@ -803,7 +865,8 @@ class ExperimentAgent(BaseAgent):
 
                 # `colab exec` exits 0 even when the script raised, so a crash shows only as missing outputs
                 got = {a.name for a in downloaded}
-                missing = [o for o in plan.expected_outputs if Path(o).name not in got]
+                optional = set(getattr(getattr(self, "_domain", None), "optional_outputs", ()))
+                missing = [o for o in plan.expected_outputs if Path(o).name not in got and o not in optional]
                 err = re.sub(r"\x1b?\[[0-9;]*m", "", proc.stderr)
                 if plan.expected_outputs and (not downloaded or (missing and "Traceback (most recent call last)" in err)):
                     result.status = "failed"
@@ -939,7 +1002,7 @@ class ExperimentAgent(BaseAgent):
             for key, tex in (self._stats_tables(r.metrics) if r.status == "success" else {}).items():
                 self._write(f"{r.experiment_id}_{key.replace(' ', '_')}_table.tex", tex)
                 tables[f"{r.experiment_id} {key}"] = tex
-            more = {**self._cv_tables(r.metrics), **self._audit_tables(r.metrics), **self._pose_tables(r.metrics), **self._benchmark_tables(r.metrics), **self._masked_tables(r.metrics)} if r.status == "success" else {}
+            more = {**self._seg_tables(r.metrics), **self._cv_tables(r.metrics), **self._audit_tables(r.metrics), **self._pose_tables(r.metrics), **self._benchmark_tables(r.metrics), **self._masked_tables(r.metrics)} if r.status == "success" else {}
             for key, tex in more.items():
                 self._write(f"{r.experiment_id}_{key.replace(' ', '_')}_table.tex", tex)
                 tables[f"{r.experiment_id} {key}"] = tex
@@ -963,6 +1026,61 @@ class ExperimentAgent(BaseAgent):
             tex += ("\\multicolumn{4}{l}{\\footnotesize $^{*}$ INT8 engine built without a calibration cache; "
                     "accuracy is not representative.} \\\\\n")
         return tex + "\\end{tabular}\n"
+
+    @staticmethod
+    def _seg_tables(metrics: dict) -> dict[str, str]:
+        """Dice and IoU of each segmentation model, the dataset overview, the explanation scores and the Jetson results."""
+        out: dict[str, str] = {}
+        models = metrics.get("seg_models") if isinstance(metrics.get("seg_models"), dict) else None
+        if models and any("dice" in m for m in models.values() if isinstance(m, dict)):
+            rows = []
+            for m in models.values():
+                if m.get("status") != "success":
+                    rows.append(f"{m.get('label', '?')} & \\multicolumn{{4}}{{c}}{{{m.get('status', 'failed')}}} \\\\")
+                    continue
+                d, i = m["dice"], m["iou"]
+                how = "fine-tuned" if m.get("fine_tuned") else "prompted"
+                rows.append(f"{m['label']} ({how}) & {d['mean']:.3f} [{d['ci_low']:.3f}, {d['ci_high']:.3f}] & "
+                            f"{i['mean']:.3f} [{i['ci_low']:.3f}, {i['ci_high']:.3f}] & {m.get('params_m', 0):.1f} & "
+                            f"{m.get('train_and_predict_seconds', 0):.0f} \\\\")
+            out["segmentation scores"] = ("\\begin{tabular}{lcccc}\n\\hline\nModel & Dice [95\\% CI] & IoU [95\\% CI] & Params (M) & Time (s) \\\\\n\\hline\n"
+                                         + "\n".join(rows) + "\n\\hline\n\\end{tabular}\n")
+            xrows = []
+            for m in models.values():
+                x = m.get("xai") if isinstance(m, dict) else None
+                if m.get("status") == "success" and x and x.get("pointing_game"):
+                    xrows.append(f"{m['label']} & {x['method'].split(' on ')[0]} & {x['pointing_game']['mean']:.2f} & "
+                                 f"{x['energy_in_region']['mean']:.2f} & {x['uniform_energy']:.2f} \\\\")
+            if xrows:
+                out["explanation scores"] = ("\\begin{tabular}{llccc}\n\\hline\nModel & Method & Pointing game & Energy in lesion & Uniform map \\\\\n\\hline\n"
+                                            + "\n".join(xrows) + "\n\\hline\n\\end{tabular}\n")
+        prof = metrics.get("dataset_profile")
+        if isinstance(prof, dict) and prof.get("per_class"):
+            has_masks = prof.get("has_masks")
+            rows = []
+            for name, c in prof["per_class"].items():
+                area = (c.get("annotation_area_fraction") or {}).get("median")
+                rows.append(f"{name.replace('_', ' ')} & {c['n']} & {100 * c['share']:.1f}\\% & {c['brightness'].get('mean', 0):.2f}"
+                            + (f" & {100 * area:.1f}\\% & {c.get('n_empty_annotation', 0)}" if has_masks and area is not None
+                               else (" & -- & --" if has_masks else "")) + " \\\\")
+            head = "Class & Images & Share & Brightness" + (" & Median lesion area & Empty masks" if has_masks else "")
+            out["dataset profile"] = ("\\begin{tabular}{l" + "c" * (5 if has_masks else 3) + "}\n\\hline\n" + head + " \\\\\n\\hline\n"
+                                     + "\n".join(rows) + "\n\\hline\n\\end{tabular}\n")
+        edge = metrics.get("seg_edge")
+        if isinstance(edge, dict) and edge:
+            rows = []
+            for key, e in edge.items():
+                for q, r in e.get("precisions", {}).items():
+                    if r.get("status") != "success":
+                        rows.append(f"{key} & {q.upper()} & \\multicolumn{{4}}{{c}}{{failed}} \\\\")
+                        continue
+                    change = f"{r['dice_change_vs_fp32']:+.3f}" if "dice_change_vs_fp32" in r else "n/a"  # n/a: no FP32 engine to compare with
+                    rows.append(f"{key} & {q.upper()} & {r['dice']['mean']:.3f} [{r['dice']['ci_low']:.3f}, {r['dice']['ci_high']:.3f}] & "
+                                f"{change} & {r['client_mean_ms']:.1f} & {r['fps']:.1f} \\\\")
+            if rows:
+                out["jetson tensorrt"] = ("\\begin{tabular}{llcccc}\n\\hline\nModel & Precision & Dice [95\\% CI] & $\\Delta$ Dice vs FP32 & Latency (ms) & FPS \\\\\n\\hline\n"
+                                         + "\n".join(rows) + "\n\\hline\n\\end{tabular}\n")
+        return out
 
     @staticmethod
     def _cv_tables(metrics: dict) -> dict[str, str]:

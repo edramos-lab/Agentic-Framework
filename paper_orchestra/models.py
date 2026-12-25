@@ -7,7 +7,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from .domains import resolve_domain
 
 
 # ---------------------------------------------------------------------------
@@ -63,10 +65,10 @@ class JetsonConfig(BaseModel):
 
 
 class DatasetSpec(BaseModel):
-    """The dataset the experiments use (the form's Dataset section); the defaults are the leukemia study."""
-    domain: str = "microscopy"  # which experiment recipe runs: microscopy | photos (paper_orchestra/domains.py)
+    """The dataset the experiments use (the form's Dataset section); with none named, nothing is assumed."""
+    domain: str = "auto"  # which experiment recipe runs: auto (from the title, dataset and models) | microscopy | photos | segmentation | generic
     source: str = "kaggle"  # kaggle | zenodo | local
-    id: str = "mehradaria/leukemia"  # Kaggle slug or Zenodo record id
+    id: str = ""  # Kaggle slug or Zenodo record id
     split: str = "official"  # official | random
     group_regex: str = ""  # what in a file name is the capture session or subject (default: a date)
 
@@ -74,6 +76,7 @@ class DatasetSpec(BaseModel):
 class ExperimentRequirements(BaseModel):
     """Specification for experiments to run (new input)."""
     datasets: list[str] = Field(default_factory=list)
+    test_dataset: str = ""  # optional: a dataset to test on besides the held-out split (e.g. an external set), as free text
     models: list[str] = Field(default_factory=list)
     metrics: list[str] = Field(default_factory=list)
     baselines: list[str] = Field(default_factory=list)
@@ -95,6 +98,14 @@ class PipelineInputs(BaseModel):
     latex_template_path: Path
     guideline: ConferenceGuideline
     experiment_requirements: ExperimentRequirements | None = None
+
+    @model_validator(mode="after")
+    def _resolve_domain(self) -> "PipelineInputs":
+        """Pick the experiment recipe from the title, dataset and models when the form left it on "auto"."""
+        exp = self.experiment_requirements
+        if exp is not None:
+            exp.dataset.domain = resolve_domain(exp.dataset.domain, self.idea.title, exp.dataset.id, *exp.datasets, *exp.models)
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +137,24 @@ class WritingPlanSection(BaseModel):
     key_points: list[str] = Field(default_factory=list)
     target_words: int = 500
     figures: list[str] = Field(default_factory=list)  # figure_ids
+
+    @field_validator("subsections", "key_points", mode="before")
+    @classmethod
+    def _text_items(cls, items: Any) -> Any:
+        """Some models return subsections as objects ({"title": ..., "target_words": ...}); keep their wording as text."""
+        if not isinstance(items, list):
+            return items
+        out = []
+        for it in items:
+            if isinstance(it, dict):
+                text = next((str(it[k]) for k in ("title", "name", "heading", "text", "description", "point", "subsection_id") if it.get(k)), "")
+                extra = it.get("key_points")
+                if isinstance(extra, list) and extra:
+                    text = f"{text}: " + "; ".join(str(e) for e in extra) if text else "; ".join(str(e) for e in extra)
+                out.append(text)
+            else:
+                out.append(it)
+        return out
 
 
 class ExperimentPlan(BaseModel):

@@ -10,9 +10,11 @@ import json
 from pathlib import Path
 
 from ..base_agent import BaseAgent
-from ..domains import MICROSCOPY, domain_of
+from ..domains import GENERIC, MICROSCOPY, domain_of
 from ..utils.metrics import compact_metrics
-from ..utils.latex import fix_undefined_refs, close_cut_off, looks_cut_off, dedupe_floats, drop_missing_figures, disable_unused_bibliography, restrict_citations, strip_fences
+from ..utils.audit import audit_claims, drop_style_leaks, fix_numbers
+from ..utils.overleaf import inline_tables
+from ..utils.latex import fix_undefined_refs, close_cut_off, looks_cut_off, dedupe_floats, drop_missing_figures, ensure_figures, disable_unused_bibliography, restrict_citations, strip_fences, dedupe_tables, fit_floats, pin_figures, typeset_safe
 from ..models import (
     GeneratedFigure,
     ManuscriptDraft,
@@ -28,7 +30,7 @@ the LaTeX content for that section.
 Rules:
 1. Write fluent, publication-quality academic prose.
 2. Use \\cite{key} for citations and \\ref{label} for figure/table cross-refs.
-3. Include \\begin{figure} environments where the plan says figures go.
+3. Include \\begin{figure}[H] environments (placement [H], never [ht]) where the plan says figures go.
 4. For experiment sections, incorporate the metrics and results data.
 5. Output ONLY the LaTeX body for this section (no \\documentclass, preamble).
 6. Start with \\section{Title} or \\subsection{Title} as appropriate.
@@ -89,6 +91,11 @@ class WritingAgent(BaseAgent):
         section_texts: list[str] = []
         for section_plan in state.outline.writing_plan:
             tex = self._write_section(state, section_plan)
+            by_id = {f.figure_id: f for f in (state.figures or [])}
+            tex, added = ensure_figures(tex, [(by_id[i].label, by_id[i].file_path.stem, by_id[i].caption)
+                                              for i in section_plan.figures if i in by_id and by_id[i].file_path.exists()])
+            if added:
+                self.logger.warning("  Section '%s': the writer left out the image of %s; put it in", section_plan.title, ", ".join(added))
             section_texts.append(tex)
             self.logger.info("  Wrote section: %s (%d chars)", section_plan.title, len(tex))
 
@@ -108,6 +115,14 @@ class WritingAgent(BaseAgent):
         full_latex, dupes = dedupe_floats(full_latex)
         if dupes:
             self.logger.warning("Removed %d duplicated figure/table environment(s)", dupes)
+        full_latex = inline_tables(full_latex, self.agent_dir.parent)  # an \\input table is compared with the writer's own copy
+        full_latex, repeated = dedupe_tables(full_latex)
+        for gone, kept in repeated:
+            self.logger.warning("Removed table %s: it repeats %s", gone or "(no label)", kept or "(no label)")
+        full_latex, fitted = fit_floats(full_latex)
+        if fitted:
+            self.logger.info("Fitted %d table/figure environment(s) to the column width", fitted)
+        full_latex, _ = pin_figures(full_latex)
         full_latex, remapped, unresolved = fix_undefined_refs(full_latex)
         if remapped:
             self.logger.warning("Pointed %d reference(s) at the label that exists: %s", len(remapped),
@@ -115,6 +130,20 @@ class WritingAgent(BaseAgent):
         if unresolved:
             self.logger.warning("References to labels that do not exist: %s", ", ".join(unresolved))
 
+        if state.experiment_output and state.experiment_output.results:  # a method claim no experiment made does not stay in the paper
+            full_latex, unsupported = audit_claims(full_latex, state.experiment_output.results)
+            for u in unsupported:
+                self.logger.warning("Removed an unsupported claim (%s): %s", u["claim"], u["sentence"][:120])
+            if unsupported:
+                self._write("claim_audit.json", json.dumps(unsupported, indent=2))
+            full_latex, corrected = fix_numbers(full_latex, state.experiment_output.results)
+            for c in corrected:
+                self.logger.warning("Corrected a number: %s %s -> %s %s", c["was"], c["unit"], c["now"], c["unit"])
+
+        full_latex, leaked = drop_style_leaks(full_latex, state, self.config.get("style_samples_path"))
+        for x in leaked:
+            self.logger.warning("Removed a sentence taken from the writing samples (%s): %s", x["claim"], x["sentence"][:120])
+        full_latex = typeset_safe(full_latex)
         out_path = self._write("manuscript.tex", full_latex)
 
         # Also write the .bib next to the manuscript
@@ -134,7 +163,7 @@ class WritingAgent(BaseAgent):
 
     # ----- voice -------------------------------------------------------------
 
-    def _build_system_prompt(self, domain=MICROSCOPY) -> str:
+    def _build_system_prompt(self, domain=GENERIC) -> str:
         """The base rules plus the domain's reporting rules; append the author's voice rules and writing samples when configured."""
         prompt = BASE_PROMPT + domain.writer_notes
         samples_path = self.config.get("style_samples_path")

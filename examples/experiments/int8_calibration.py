@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import glob
+import re
 from pathlib import Path
 from typing import Iterable
 
@@ -76,10 +77,61 @@ def _calibrator(base):
     return Calibrator
 
 
-def build_plan(onnx_path: Path, batches: Iterable[np.ndarray], cache_path: Path, fp16: bool = False,
-               workspace_mb: int = 1024):
-    """Calibrate and build: returns (serialized plan, summary).  fp16 lets layers that gain nothing stay in FP16."""
-    logger = trt.Logger(trt.Logger.WARNING)
+def head_layers(onnx_path: Path, n: int = 8) -> list[str]:
+    """Names of the last `n` layers of the network (the output head), to keep out of INT8 when a quantised build collapses."""
+    logger = trt.Logger(trt.Logger.ERROR)
+    network = trt.Builder(logger).create_network(0)
+    if not trt.OnnxParser(network, logger).parse_from_file(str(onnx_path)):
+        return []
+    return [network.get_layer(i).name for i in range(max(0, network.num_layers - n), network.num_layers)]
+
+
+def widen(pinned: list[str], message: str) -> str | None:
+    """The next layer-name prefix to keep in FP16, read from a TensorRT "no implementation for node X" message (None: nothing new)."""
+    hit = re.search(r"implementation for node (\S+)", message)
+    if not hit:
+        return None
+    node = hit.group(1)
+    parts = node.split("/")
+    prefix = "/".join(parts[:3]) if len(parts) > 4 else node.rsplit("/", 1)[0]  # the block the node belongs to (/model.22/proto)
+    while prefix in pinned and prefix.count("/") > 1:  # already pinned and still failing: widen to the parent
+        prefix = prefix.rsplit("/", 1)[0]
+    return prefix if prefix and prefix not in pinned else None
+
+
+class _Logger(trt.ILogger):
+    """A TensorRT logger that remembers the layers TensorRT says it found no implementation for."""
+
+    def __init__(self):
+        super().__init__()
+        self.unplaced: list[str] = []
+
+    def log(self, severity, msg):
+        if severity <= trt.ILogger.Severity.ERROR:
+            hit = re.search(r"implementation for node (\S+)", msg)
+            if hit:
+                self.unplaced.append(hit.group(1))
+
+
+def _pin_fp16(network, prefixes: list[str]) -> int:
+    """Keep every float layer whose name starts with one of `prefixes` in FP16 (outside INT8); returns how many."""
+    n = 0
+    for i in range(network.num_layers):
+        layer = network.get_layer(i)
+        if not any(layer.name.startswith(p) for p in prefixes):
+            continue
+        if layer.type in (trt.LayerType.CONSTANT, trt.LayerType.SHAPE, trt.LayerType.SHUFFLE, trt.LayerType.GATHER):
+            continue
+        layer.precision = trt.float16
+        for k in range(layer.num_outputs):
+            if layer.get_output_type(k) == trt.float32:
+                layer.set_output_type(k, trt.float16)
+        n += 1
+    return n
+
+
+def _build(onnx_path: Path, batches, cache_path: Path, fp16: bool, workspace_mb: int, pinned: list[str]):
+    logger = _Logger()
     builder = trt.Builder(logger)
     network = builder.create_network(0)
     parser = trt.OnnxParser(network, logger)
@@ -92,20 +144,43 @@ def build_plan(onnx_path: Path, batches: Iterable[np.ndarray], cache_path: Path,
     config.set_flag(trt.BuilderFlag.INT8)
     if fp16:
         config.set_flag(trt.BuilderFlag.FP16)
+    if pinned:
+        config.set_flag(trt.BuilderFlag.PREFER_PRECISION_CONSTRAINTS)
+        _pin_fp16(network, pinned)
     if any(d < 0 for d in inp.shape):
         profile = builder.create_optimization_profile()
         profile.set_shape(inp.name, shape, shape, shape)
         config.add_optimization_profile(profile)
-    calibrator = _calibrator(trt.IInt8EntropyCalibrator2)(batches, cache_path, shape)
+    calibrator = _calibrator(trt.IInt8EntropyCalibrator2)(iter(batches), cache_path, shape)
     config.int8_calibrator = calibrator
     try:
         plan = builder.build_serialized_network(network, config)
     finally:
         calibrator.free()
-    if plan is None or not cache_path.exists():
-        raise RuntimeError("TensorRT produced no calibration cache")
-    return plan, {"calibration_batches": calibrator.used, "input_shape": list(shape), "algorithm": "entropy",
-                  "fp16_fallback": fp16, "tensorrt": trt.__version__}
+    return plan, calibrator, shape, logger
+
+
+def build_plan(onnx_path: Path, batches: Iterable[np.ndarray], cache_path: Path, fp16: bool = False,
+               workspace_mb: int = 1024, attempts: int = 5):
+    """Calibrate and build: returns (serialized plan, summary).  fp16 lets layers that gain nothing stay in FP16.
+
+    When TensorRT finds no INT8 implementation for a node (YOLO's prototype convolution on the Orin Nano), the layers around that
+    node are pinned to FP16 and the build is repeated; the pinned name prefixes are reported in the summary."""
+    batches = list(batches)  # every attempt calibrates on the same images
+    pinned: list[str] = []
+    for _ in range(attempts):
+        cache_path.unlink(missing_ok=True)
+        plan, calibrator, shape, logger = _build(onnx_path, batches, cache_path, fp16, workspace_mb, pinned)
+        if cache_path.exists():  # the cache is what trtexec reads; the host's own engine is not needed
+            return plan, {"calibration_batches": calibrator.used, "input_shape": list(shape), "algorithm": "entropy",
+                          "fp16_fallback": fp16, "tensorrt": trt.__version__, "pinned_to_fp16": pinned}
+        if not logger.unplaced:
+            break
+        prefix = widen(pinned, f"implementation for node {logger.unplaced[0]}")
+        if prefix is None:
+            break
+        pinned.append(prefix)
+    raise RuntimeError("TensorRT produced no calibration cache" + (f" (tried pinning {pinned} to FP16)" if pinned else ""))
 
 
 def make_cache(onnx_path: Path, batches: Iterable[np.ndarray], cache_path: Path, fp16: bool = False,

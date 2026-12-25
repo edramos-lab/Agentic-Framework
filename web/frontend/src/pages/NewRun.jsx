@@ -32,6 +32,26 @@ function Section({ title, description, children }) {
   );
 }
 
+// What the dataset lines say about the data: the first line naming a source ("Kaggle: owner/name" or "Zenodo: 12345");
+// "photos" picks the photograph recipe, "random split" a stratified split, "session: REGEX" the capture-session pattern.
+// Without a source nothing is assumed: the experiment recipe is picked from the title, dataset and models ("auto").
+function datasetFromLines(text) {
+  const out = { domain: "auto", source: "kaggle", id: "", split: "official", group_regex: "" };
+  for (const line of text.split("\n")) {
+    const kaggle = line.match(/kaggle[:\s]+([\w.-]+\/[\w.-]+)/i);
+    const zenodo = line.match(/zenodo[:\s]+(?:record\s*)?(\d+)/i);
+    if (!kaggle && !zenodo) continue;
+    out.source = zenodo ? "zenodo" : "kaggle";
+    out.id = zenodo ? zenodo[1] : kaggle[1];
+    if (/photo/i.test(line)) out.domain = "photos";
+    if (/random\s+split/i.test(line)) out.split = "random";
+    const session = line.match(/session[:\s]+(\S+)/i);
+    if (session) out.group_regex = session[1].replace(/[,;]$/, "");
+    break;
+  }
+  return out;
+}
+
 export default function NewRun() {
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
@@ -56,15 +76,6 @@ export default function NewRun() {
     sections_required: "Introduction, Related Work, Methodology, Experiments, Results, Discussion, Conclusion",
   });
 
-  // The dataset the experiments use; the defaults are the leukemia study (blood smears from Kaggle)
-  const [dataset, setDataset] = useState({
-    domain: "microscopy",
-    source: "kaggle",
-    id: "mehradaria/leukemia",
-    split: "official",
-    group_regex: "",
-  });
-
   const [colab, setColab] = useState({
     enabled: true,
     gpu_type: "T4",
@@ -83,6 +94,7 @@ export default function NewRun() {
 
   const [experiment, setExperiment] = useState({
     datasets: "",
+    test_dataset: "",
     models: "",
     metrics: "",
     baselines: "",
@@ -109,7 +121,7 @@ export default function NewRun() {
 
     try {
       // Upload template if provided
-      let templateFilename = "template.tex";
+      let templateFilename = "";
       if (templateFile) {
         await uploadFiles([templateFile]);
         templateFilename = templateFile.name;
@@ -166,13 +178,8 @@ export default function NewRun() {
             .map((s) => s.trim())
             .filter(Boolean),
           timeout_minutes: experiment.timeout_minutes,
-          dataset: {
-            domain: dataset.domain,
-            source: dataset.source,
-            id: dataset.id.trim(),
-            split: dataset.split,
-            group_regex: dataset.group_regex.trim(),
-          },
+          dataset: datasetFromLines(experiment.datasets),
+          test_dataset: experiment.test_dataset.trim(),
           // Training goes to Colab; edge benchmarks go to the Jetson when one is set up
           backend: "colab",
           jetson: {
@@ -210,7 +217,6 @@ export default function NewRun() {
     setter((prev) => ({ ...prev, [field]: e.target.value }));
   const upIdea = up(setIdea);
   const upGuide = up(setGuideline);
-  const upDataset = up(setDataset);
   const upColab = up(setColab);
   const upJetson = up(setJetson);
   const upExp = up(setExperiment);
@@ -333,8 +339,24 @@ export default function NewRun() {
             label="Datasets (one per line)"
             value={experiment.datasets}
             onChange={upExp("datasets")}
-            placeholder={"ImageNet-1K\nCIFAR-100"}
+            placeholder={"Breast ultrasound images (Kaggle: aryashah2k/breast-ultrasound-images-dataset)\nLower-limb photographs (Zenodo: 17102801, photos, random split)"}
           />
+          <p className="-mt-2 text-xs text-gray-500">
+            Name the data and where it comes from: <code>Kaggle: owner/name</code> or <code>Zenodo: record id</code>. Add{" "}
+            <code>photos</code> for photographs of people (default: blood-smear microscopy), <code>random split</code> when the
+            dataset has no train/ and test/ folders, and <code>session: REGEX</code> for the capture session in file names. With none
+            of these no dataset is assumed and the experiments are chosen from the title and the models. Kaggle and Zenodo tokens are kept on the API Keys page.
+          </p>
+          <Input
+            label="Dataset to be tested (optional)"
+            value={experiment.test_dataset}
+            onChange={upExp("test_dataset")}
+            placeholder="e.g. an external set: BUS-BRA (Zenodo: 8231412), or a local folder"
+          />
+          <p className="-mt-2 text-xs text-gray-500">
+            Leave empty to test only on the held-out split of the datasets above. Free text: it is given to the outline planner,
+            which plans the test only if an available script can run it.
+          </p>
           <Textarea
             label="Models (one per line)"
             value={experiment.models}
@@ -369,37 +391,6 @@ export default function NewRun() {
             multiple
             accept=".py,.sh,.r,.json"
             onChange={(e) => setScriptFiles([...e.target.files])}
-          />
-        </div>
-      </Section>
-
-      {/* Dataset */}
-      <Section
-        title="Dataset"
-        description="Which data the experiments use and which recipe runs on them. Kaggle and Zenodo tokens are kept on the API Keys page."
-      >
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <Select label="Kind of images" value={dataset.domain} onChange={upDataset("domain")}>
-            <option value="microscopy">Blood-smear microscopy (cells, stains)</option>
-            <option value="photos">Photographs (person, background)</option>
-          </Select>
-          <Select label="Source" value={dataset.source} onChange={upDataset("source")}>
-            <option value="kaggle">Kaggle</option>
-            <option value="zenodo">Zenodo</option>
-          </Select>
-          <Input
-            label={dataset.source === "zenodo" ? "Zenodo record id" : "Kaggle dataset (owner/name)"}
-            value={dataset.id}
-            onChange={upDataset("id")}
-          />
-          <Select label="Train/test split" value={dataset.split} onChange={upDataset("split")}>
-            <option value="official">The dataset's own train/ and test/ folders</option>
-            <option value="random">Random, stratified</option>
-          </Select>
-          <Input
-            label="Capture session in the file name (regex, optional)"
-            value={dataset.group_regex}
-            onChange={upDataset("group_regex")}
           />
         </div>
       </Section>

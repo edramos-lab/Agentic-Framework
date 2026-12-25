@@ -93,26 +93,31 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> dict:
         """Chat and parse the response as JSON."""
-        raw = self.chat(
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"} if self.provider not in ("anthropic", "openrouter") else None,
-        )
-        # Strip markdown code fences if present
-        text = raw.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            text = "\n".join(lines[1:])
-            if text.endswith("```"):
-                text = text[:-3]
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:  # a model without a JSON mode may wrap the object in a sentence
-            start, end = text.find("{"), text.rfind("}")
-            if start < 0 or end <= start:
-                raise
-            return json.loads(text[start:end + 1])
+        for attempt in range(3):  # a long answer is sometimes malformed JSON; ask again
+            raw = self.chat(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"} if self.provider not in ("anthropic", "openrouter") else None,
+            )
+            # Strip markdown code fences if present
+            text = raw.strip()
+            if text.startswith("```"):
+                lines = text.splitlines()
+                text = "\n".join(lines[1:])
+                if text.endswith("```"):
+                    text = text[:-3]
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:  # a model without a JSON mode may wrap the object in a sentence
+                start, end = text.find("{"), text.rfind("}")
+                try:
+                    if start < 0 or end <= start:
+                        raise
+                    return json.loads(text[start:end + 1])
+                except json.JSONDecodeError:
+                    if attempt == 2:
+                        raise
 
     # ----- private -----------------------------------------------------------
 
